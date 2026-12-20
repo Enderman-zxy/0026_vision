@@ -311,8 +311,7 @@ cv::Mat MarkerDetector::preprocess(const cv::Mat& frame) {
   cv::threshold(gray, binary, thresh, 255, cv::THRESH_BINARY);
 
   cv::Mat morphed;
-  cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
-  cv::morphologyEx(binary, morphed, cv::MORPH_OPEN, kernel);
+  cv::morphologyEx(binary, morphed, cv::MORPH_OPEN, cv::Mat());
 
   return morphed;
 }

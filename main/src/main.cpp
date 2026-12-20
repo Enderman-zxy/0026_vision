@@ -1,11 +1,16 @@
 // 串口通信开关， 1=关闭串口，使用终端输出，0=开启串口
 #define MOCK_UART 0
 // 防抖开关，1=打开防抖，0=关闭防抖
-#define ENABLE_DEBOUNCE 1
+#define ENABLE_DEBOUNCE 0
 // 单位开关，1=x坐标单位为毫米，0=x坐标单位为像素
 #define MM_OR_PX 0
 // 调试开关，1=打印详细日志，0=只打印warn和error
 // #define DEBUG_VERBOSE 0
+// 特殊状态返回开关 0=特殊状态（未检测到）下不返回
+// 1=特殊状态（未检测到）下返回特殊值
+#define SPECIAL_STATUS 0
+// 时间测量开关 1=开启时间测量 0=关闭时间测量
+#define TIME_MEASURE 0
 
 // #include "main.h"
 
@@ -293,36 +298,24 @@ int _main(int argc, char* argv[]) {
   if (!init_uart_pins()) return -1;
   peripheral::key::Key key(nullptr, true);
   // send_single_byte(0xFE);
-  while (!app::need_exit()) {
-    // send_single_byte(0xAA);
-    send_data_packet(0XAAAA,0XAAAA,0XAAAA);
-    usleep(100000);
-    int key_code = 0, key_state = 0;
-    if (key.read(key_code, key_state) == err::Err::ERR_NONE) {
-      if (key_code == maix::peripheral::key::KEY_OK &&
-          key_state == maix::peripheral::key::KEY_PRESSED) {
-        log::info("OK button pressed, exiting");
-        break;
-      }
-    }
-  }
 #if MOCK_UART
   log::warn(
       "!!! MOCK_UART=1: 串口是假的，所有 0xFE/0xFC/6 字节包只会打到日志 !!!");
 #endif
 
-  log::info("Vision System Started. Waiting for commands ...");
-  log::info("[Config] algo=%dx%d cam=%dx%d fx=%.2f fy=%.2f cx=%.2f cy=%.2f",
-            ALGO_W, ALGO_H, CAM_W, CAM_H, camera_matrix.at<double>(0, 0),
-            camera_matrix.at<double>(1, 1), camera_matrix.at<double>(0, 2),
-            camera_matrix.at<double>(1, 2));
-  log::info(
-      "[Config] extrinsics pitch=%.1fdeg cam_h=%.3fm target_h=%.3fm fwd=%.3fm",
-      kCameraExtrinsics.pitch_deg, kCameraExtrinsics.cam_height_m,
-      kCameraExtrinsics.target_height_m, kCameraExtrinsics.cam_forward_m);
+  // log::info("Vision System Started. Waiting for commands ...");
+  // log::info("[Config] algo=%dx%d cam=%dx%d fx=%.2f fy=%.2f cx=%.2f cy=%.2f",
+  //           ALGO_W, ALGO_H, CAM_W, CAM_H, camera_matrix.at<double>(0, 0),
+  //           camera_matrix.at<double>(1, 1), camera_matrix.at<double>(0, 2),
+  //           camera_matrix.at<double>(1, 2));
+  // log::info(
+  //     "[Config] extrinsics pitch=%.1fdeg cam_h=%.3fm target_h=%.3fm
+  //     fwd=%.3fm", kCameraExtrinsics.pitch_deg,
+  //     kCameraExtrinsics.cam_height_m, kCameraExtrinsics.target_height_m,
+  //     kCameraExtrinsics.cam_forward_m);
   {
     // 分辨率必须开到 640x480
-    camera::Camera cam(CAM_W, CAM_H);
+    camera::Camera cam(CAM_W, CAM_H, image::FMT_GRAYSCALE, nullptr, -1, 1);
 
     int frame_count = 0;
 
@@ -362,7 +355,7 @@ int _main(int argc, char* argv[]) {
 #endif
           log::info("Received 0xFF: start tracking box.");
         } else if (cmd == 0xFD) {
-          send_single_byte(0xFE);
+          // send_single_byte(0xFC);
           current_state = STATE_TRACK_EXIT;
           log::info("Received 0xFD: switch to exit tag.");
         }
@@ -381,7 +374,9 @@ int _main(int argc, char* argv[]) {
         frame_count++;
         continue;
       }
-
+#if TIME_MEASURE
+      uint64_t us_start = maix::time::ticks_us();
+#endif
       image::Image* img = cam.read();
       if (!img) {
         usleep(10000);
@@ -391,7 +386,7 @@ int _main(int argc, char* argv[]) {
 
       cv::Mat frame_hd;
       // [L1] 相机默认输出 RGB888，要让 OpenCV 拿到真正的 BGR
-      image::image2cv(*img, frame_hd, true);
+      image::image2cv(*img, frame_hd, false, false);
 
       int16_t send_x = 0, send_y = 0, send_d = 0;
 
@@ -416,7 +411,9 @@ int _main(int argc, char* argv[]) {
         } else {
           box_detected_frames = 0;
           box_lost_frames++;
-
+#if SPECIAL_STATUS
+          send_data_packet(0, 0, -1);
+#endif
           if (box_lost_frames > MAX_LOST_FRAMES) {
             box_is_stable = false;
           }
@@ -431,8 +428,8 @@ int _main(int argc, char* argv[]) {
       }
 
       if (detected) {
-        log::info("[State %d] X:%d Y:%d D:%d", current_state, send_x, send_y,
-                  send_d);
+        // log::info("[State %d] X:%d Y:%d D:%d", current_state, send_x, send_y,
+        //           send_d);
 
         // 外参自检：这个残差正常应接近 0；明显非 0 说明
         // kCameraExtrinsics.pitch_deg / cam_height_m 标错了（每 30 帧打一次）
@@ -441,7 +438,12 @@ int _main(int argc, char* argv[]) {
                     last_height_residual_mm);
         }
         send_data_packet(send_x, send_y, send_d);
-
+#if TIME_MEASURE
+        uint64_t us_end = maix::time::ticks_us();
+        if (current_state == STATE_TRACK_BOX) {
+          log::info("time: %d", us_end - us_start);
+        }
+#endif
         if (current_state == STATE_TRACK_EXIT) {
           send_single_byte(0xFC);
           current_state = STATE_IDLE;
