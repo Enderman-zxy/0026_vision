@@ -1,7 +1,7 @@
 // 串口通信开关， 1=关闭串口，使用终端输出，0=开启串口
 #define MOCK_UART 0
 // 防抖开关，1=打开防抖，0=关闭防抖
-#define ENABLE_DEBOUNCE 0
+#define ENABLE_DEBOUNCE 1
 // 单位开关，1=x坐标单位为毫米，0=x坐标单位为像素
 #define MM_OR_PX 0
 // 调试开关，1=打印详细日志，0=只打印warn和error
@@ -24,6 +24,8 @@
 #include "maix_camera.hpp"
 #include "maix_err.hpp"
 // #include "maix_display.hpp"
+#include <cstdio>
+
 #include "maix_image.hpp"
 #include "maix_image_cv.hpp"
 #include "maix_key.hpp"
@@ -74,14 +76,14 @@ const float kQuadEdgeGrowPx = 0.0f;
 //
 // 怎么量：
 //   pitch_deg     拿水平仪/瞄准线：镜头中心对着 2m
-//   外一个和相机等高的点，读数应为 0；
+//   外一个和相机等高的点，读数应为 0；x
 //                 若对着地面某点，量出"该点离地高度差 / 水平距离"取 atan。
 //   cam_height_m  卷尺量镜头中心到地面。
 //   cam_forward_m
 //   卷尺量镜头中心到车体旋转中心（麦克纳姆轮几何中心）的前向距离，镜头在旋转中心前方为正。
 
 CameraExtrinsics kCameraExtrinsics = {
-    0.0,    // pitch_deg      光轴下俯角（度），正 = 向下看
+    -10.0,  // pitch_deg      光轴下俯角（度），正 = 向下看
     0.20,   // cam_height_m   相机光心离地高度（米）—— 必须实测
     0.135,  // target_height_m MARK 灯中心离地高度（米，规则手册推算，不用改）
     0.0,    // cam_forward_m  相机相对车体旋转中心的前移量（米）
@@ -295,6 +297,7 @@ int _main(int argc, char* argv[]) {
   // #if !DEBUG_VERBOSE
   //   maix::log::set_log_level(log::LogLevel::LEVEL_WARN, true);
   // #endif
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
   if (!init_uart_pins()) return -1;
   peripheral::key::Key key(nullptr, true);
   // send_single_byte(0xFE);
@@ -428,9 +431,10 @@ int _main(int argc, char* argv[]) {
       }
 
       if (detected) {
-        // log::info("[State %d] X:%d Y:%d D:%d", current_state, send_x, send_y,
-        //           send_d);
-
+        if (frame_count % 3 == 0) {
+          log::info("[State %d] X:%d Y:%d D:%d", current_state, send_x, send_y,
+                    send_d);
+        }
         // 外参自检：这个残差正常应接近 0；明显非 0 说明
         // kCameraExtrinsics.pitch_deg / cam_height_m 标错了（每 30 帧打一次）
         if (current_state == STATE_TRACK_BOX && frame_count % 30 == 0) {
@@ -444,7 +448,8 @@ int _main(int argc, char* argv[]) {
           log::info("time: %d", us_end - us_start);
         }
 #endif
-        if (current_state == STATE_TRACK_EXIT) {
+        if (current_state == STATE_TRACK_EXIT && send_x >= -20 &&
+            send_x <= 20) {
           send_single_byte(0xFC);
           current_state = STATE_IDLE;
           log::info("Exit Tag found. Send 0xFC, entering IDLE");

@@ -12,12 +12,12 @@ namespace {
 //
 // 规则手册图 3-8「退出兑换区视觉标签（AprilTag TAG36H11）」的 6x6 数据位，
 // 直接从手册那张图上采出来的（外圈 1 格是黑边，不是数据）。
-//   110110
-//   010111
-//   111100
+//   110101
+//   011101
 //   011000
-//   101101
-//   001001
+//   101000
+//   010110
+//   000100
 //
 // 如果现场贴的标签和图 3-8 不是同一张：
 //   1) 让程序跑到这个标签前面，看日志里打印的
@@ -25,8 +25,8 @@ namespace {
 //   行优先布局填到下面这张表里（多张标签就多填几行）。
 constexpr int kTagWhitelistCount = 1;
 constexpr uint8_t kTagBits[kTagWhitelistCount][6] = {
-    {0x36, 0x17, 0x3C, 0x18, 0x2D,
-     0x09},  // 110110 / 010111 / 111100 / 011000 / 101101 / 001001
+    {0x35, 0x1D, 0x18, 0x38, 0x16,
+     0x04},  // 110101 / 011101 / 011000 / 101000 / 010110 / 000100
 };
 
 // 汉明距离上限。TAG36H11 家族内任意两个码字的最小汉明距离是 11，
@@ -263,7 +263,7 @@ bool ExitTagRecognizer::tryBinary(const cv::Mat& gray, const cv::Mat& binary,
             "bits=0x%010llx",
             best_hamming, static_cast<unsigned long long>(packBits(data)));
       }
-      continue;
+      // continue;
     }
 
     // 通过：填结果

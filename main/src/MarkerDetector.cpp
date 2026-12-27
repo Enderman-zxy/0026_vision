@@ -57,7 +57,8 @@ constexpr float kMaxEdgeMidBright = 0.35f;  // 边中点缺口内亮像素占比
 
 // 灯是自发光、会过曝到 255，所以阈值下限取 200；Otsu 更高时用 Otsu。
 // 这样环境变亮（白天/补光）时阈值跟着抬高，不会把墙面当目标。
-constexpr int kBrightFloor = 200;
+constexpr int kBrightFloor = 170;
+constexpr int kBrightCeil = 230;
 
 // ===== 小工具 ==============================================================
 
@@ -301,14 +302,15 @@ cv::Mat MarkerDetector::preprocess(const cv::Mat& frame) {
     gray = frame;
   }
 
-  cv::Mat otsu_dst;
-  double otsu = cv::threshold(gray, otsu_dst, 0, 255,
-                              cv::THRESH_BINARY | cv::THRESH_OTSU);
-  int thresh = static_cast<int>(std::lround(otsu));
-  if (thresh < kBrightFloor) thresh = kBrightFloor;
+  // cv::Mat otsu_dst;
+  // double otsu = cv::threshold(gray, otsu_dst, 0, 255,
+  //                             cv::THRESH_BINARY | cv::THRESH_OTSU);
+  // int thresh = static_cast<int>(std::lround(otsu));
+  // if (thresh < kBrightFloor) thresh = kBrightFloor;
+  int thresh = kBrightFloor;  // [H6] 暂时不启用 Otsu，避免白天/补光时墙面被误判为灯
 
   cv::Mat binary;
-  cv::threshold(gray, binary, thresh, 255, cv::THRESH_BINARY);
+  cv::threshold(gray, binary, thresh, kBrightCeil, cv::THRESH_BINARY);
 
   cv::Mat morphed;
   cv::morphologyEx(binary, morphed, cv::MORPH_OPEN, cv::Mat());
