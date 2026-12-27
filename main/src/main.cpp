@@ -350,6 +350,23 @@ bool process_exit_tag(cv::Mat& frame_algo, cv::Mat& frame_hd, int16_t& out_x,
   return true;
 }
 
+static void downsample2xBox(const cv::Mat& src, cv::Mat& dst) {
+  if (src.cols == ALGO_W * 2 && src.rows == ALGO_H * 2 && src.type() == CV_8UC1) {
+    dst.create(ALGO_H, ALGO_W, CV_8UC1);
+    for (int y = 0; y < ALGO_H; ++y) {
+      const uint8_t* r0 = src.ptr<uint8_t>(y * 2);
+      const uint8_t* r1 = src.ptr<uint8_t>(y * 2 + 1);
+      uint8_t* out = dst.ptr<uint8_t>(y);
+      for (int x = 0; x < ALGO_W; ++x) {
+        const int sx = x * 2;
+        out[x] = static_cast<uint8_t>((int(r0[sx]) + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2) >> 2);
+      }
+    }
+  } else {
+    cv::resize(src, dst, cv::Size(ALGO_W, ALGO_H), 0, 0, cv::INTER_LINEAR);
+  }
+}
+
 int _main(int argc, char* argv[]) {
   (void)argc;
   (void)argv;
@@ -391,6 +408,7 @@ int _main(int argc, char* argv[]) {
         kCameraExtrinsics.target_height_m, kCameraExtrinsics.cam_forward_m,
         kCameraExtrinsics.pitch_deg);
 
+    cv::Mat frame_algo(ALGO_H, ALGO_W, CV_8UC1);
     int frame_count = 0;
 #if TIME_MEASURE
     uint64_t tm_total_us = 0, tm_proc_us = 0;
@@ -475,9 +493,7 @@ int _main(int argc, char* argv[]) {
       int16_t send_x = 0, send_y = 0, send_d = 0;
       bool detected = false;
 
-      cv::Mat frame_algo;
-      cv::resize(frame_hd, frame_algo, cv::Size(ALGO_W, ALGO_H), 0, 0,
-                 cv::INTER_LINEAR);
+      downsample2xBox(frame_hd, frame_algo);
 
       if (current_state == STATE_TRACK_BOX) {
         detected =

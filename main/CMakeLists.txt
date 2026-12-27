@@ -88,5 +88,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #     include_directories(${EIGEN3_INCLUDE_DIRS})
 # endif()
 
+# Enable -O3 -funroll-loops (MaixCDK defaults to MinSizeRel -Os)
+list(APPEND ADD_DEFINITIONS_PRIVATE -O3 -funroll-loops)
+
 register_component()
 

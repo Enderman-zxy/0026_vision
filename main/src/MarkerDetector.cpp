@@ -602,7 +602,7 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
   }
 
   // 轻度 3x3 高斯降噪（把弱光高 ISO 噪声方差压低 ~6 倍，同时保留 2px 远距小灯臂）
-  cv::Mat smooth;
+  thread_local cv::Mat smooth, small, small_open, bg, tophat, binary, labels, stats, centroids;
   cv::GaussianBlur(gray, smooth, cv::Size(3, 3), 0.8);
 
   // 光照不变白顶帽：tophat = smooth - open(smooth, rect_k)
@@ -620,18 +620,24 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
   const int ds_w = std::max(16, (gray.cols + 3) / 4);
   const int ds_h = std::max(16, (gray.rows + 3) / 4);
   const int k_small = is_roi ? 3 : 5;
-  cv::Mat small, small_open, bg, tophat;
   cv::resize(smooth, small, cv::Size(ds_w, ds_h), 0, 0, cv::INTER_AREA);
-  cv::Mat k_el = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k_small, k_small));
-  cv::morphologyEx(small, small_open, cv::MORPH_OPEN, k_el);
+  static const cv::Mat k_el_3 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+  static const cv::Mat k_el_5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+  (void)k_small;
+  cv::morphologyEx(small, small_open, cv::MORPH_OPEN, is_roi ? k_el_3 : k_el_5);
   cv::resize(small_open, bg, smooth.size(), 0, 0, cv::INTER_LINEAR);
   cv::subtract(smooth, bg, tophat);
 
-  // P1-1: 基于局部统计量 (mu + k * sigma) 的自适应顶帽阈值，消除绝对阈值误检/漏检
-  cv::Scalar th_mu, th_sigma;
-  cv::meanStdDev(tophat, th_mu, th_sigma);
-  const int t0 = std::clamp(static_cast<int>(std::lround(th_mu[0] + 1.6 * th_sigma[0])), 14, 48);
-  const int t1 = std::clamp(static_cast<int>(std::lround(th_mu[0] + 0.9 * th_sigma[0])), 7, 28);
+  uint64_t th_sum = 0, th_sq = 0;
+  for (int r = 0; r < tophat.rows; ++r) {
+    const uchar* rp = tophat.ptr<uchar>(r);
+    for (int c = 0; c < tophat.cols; ++c) { uint32_t v = rp[c]; th_sum += v; th_sq += uint64_t(v) * v; }
+  }
+  const double th_n = std::max(1.0, double(tophat.rows) * tophat.cols);
+  const double th_mu = double(th_sum) / th_n;
+  const double th_sigma = std::sqrt(std::max(0.0, double(th_sq) / th_n - th_mu * th_mu));
+  const int t0 = std::clamp(static_cast<int>(std::lround(th_mu + 1.6 * th_sigma)), 14, 48);
+  const int t1 = std::clamp(static_cast<int>(std::lround(th_mu + 0.9 * th_sigma)), 7, 28);
 
   // 最多 3 档快速级联：
   //   Pass 0: tophat >= t0（自适应高置信快路径，命中立即早退）
@@ -652,7 +658,6 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
   const int max_blob_dim = static_cast<int>(0.55 * std::max(base_w, base_h));
 
   for (int pass = 0; pass < 3; ++pass) {
-    cv::Mat binary;
     if (passes[pass].use_tophat) {
       cv::threshold(tophat, binary, passes[pass].thresh, 255, cv::THRESH_BINARY);
     } else {
@@ -673,13 +678,19 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
       }
       const int lo = std::max(25, p10);
       const int hi = std::min(240, std::max(lo + 1, p98));
-      cv::Mat tmp;
-      double otsu = cv::threshold(smooth, tmp, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
-      int t = std::clamp(static_cast<int>(std::lround(otsu)), lo, hi);
-      cv::threshold(smooth, binary, t, 255, cv::THRESH_BINARY);
+      double sum_all = 0.0, sum_b = 0.0, max_var = -1.0;
+      for (int i = 0; i < 256; ++i) sum_all += double(i) * hist[i];
+      int w_b = 0, otsu_t = lo;
+      for (int i = 0; i < 256; ++i) {
+        w_b += hist[i]; if (!w_b) continue;
+        int w_f = total_px - w_b; if (!w_f) break;
+        sum_b += double(i) * hist[i];
+        double d = sum_b / w_b - (sum_all - sum_b) / w_f;
+        double bv = double(w_b) * w_f * d * d;
+        if (bv > max_var) { max_var = bv; otsu_t = i; }
+      }
+      cv::threshold(smooth, binary, std::clamp(otsu_t, lo, hi), 255, cv::THRESH_BINARY);
     }
-
-    cv::Mat labels, stats, centroids;
     const int num_labels =
         cv::connectedComponentsWithStats(binary, labels, stats, centroids, 8, CV_32S);
     if (num_labels <= 3) continue;
