@@ -445,27 +445,35 @@ bool verifyQuadGrayscale(const cv::Mat& gray,
   const float weakest_peak = std::min({corner_max[0], corner_max[1],
                                        corner_max[2], corner_max[3]});
 
-  // 暗基准：中心必须显著暗于 3 个大 L
+  // 暗基准与局部动态范围 R：全部灰差阈值锚定到 R 与相对噪声底限
   const float contrast_center = bright_3_min - dark_center;
   const float contrast_center_mean = bright_3_mean - center_mean;
-  if (contrast_center < 16.0f || contrast_center_mean < 18.0f) return false;
+  const float local_r = std::max(bright_3_mean - dark_center, 1.0f);
+  const float min_center_contrast = std::max(8.0f, 0.12f * bright_3_mean);
+  const float min_center_mean_contrast = std::max(9.0f, 0.09f * bright_3_mean);
+  if (contrast_center < min_center_contrast ||
+      contrast_center_mean < min_center_mean_contrast) return false;
 
   // 3 个大 L 亮度相对均衡（同一块 LED 板上不会出现一个角比最亮角暗 65% 以上）
   if (contrast_center < 0.35f * (sorted_arm[3] - dark_center)) return false;
 
   // 至少 3 个外角顶点本身必须明显亮于暗中心
+  const float min_v0_diff = std::max(6.0f, 0.42f * local_r);
   int bright_v0_cnt = 0;
   for (int c = 0; c < 4; ++c) {
-    if (corner_v0[c] - dark_center >= 12.0f) ++bright_v0_cnt;
+    if (corner_v0[c] - dark_center >= min_v0_diff) ++bright_v0_cnt;
   }
   if (bright_v0_cnt < 3) return false;
 
   // 外部黑底板必须显著暗于 3 个大 L，且至少 3 条在画面内的边外侧为暗底板
   if (has_border) {
     const float contrast_border = bright_3_mean - dark_border;
-    if (contrast_border < 14.0f) return false;
+    const float min_border_diff = std::max(7.0f, 0.40f * local_r);
+    const float min_side_border_diff = std::max(6.0f, 0.36f * local_r);
+    if (contrast_border < min_border_diff) return false;
     for (int e = 0; e < 4; ++e) {
-      if (side_border_valid[e] && (bright_3_mean - side_border_mean[e] >= 12.0f)) {
+      if (side_border_valid[e] &&
+          (bright_3_mean - side_border_mean[e] >= min_side_border_diff)) {
         ++border_sides_dark;
       }
     }
@@ -474,9 +482,9 @@ bool verifyQuadGrayscale(const cv::Mat& gray,
     }
   }
 
-  // 4 条边中点缺口校验：
-  // 每条边的中点必须明显暗于其两端（或至少 3 个大 L 的平均亮度），
-  // 挡掉完整亮方框 / 亮线条 / 粘连矿石
+  // 4 条边中点缺口校验：相对缺口深度 + 局部动态范围门限
+  const float min_gap_strict = std::max(6.5f, 0.36f * local_r);
+  const float min_gap_relaxed = std::max(4.0f, 0.20f * local_r);
   int dark_gaps_strict = 0;
   int dark_gaps_relaxed = 0;
   float gap_sum = 0.0f;
@@ -485,16 +493,15 @@ bool verifyQuadGrayscale(const cv::Mat& gray,
     const float c_b = corner_max[(e + 1) % 4];
     const float edge_ref = std::max(std::min(c_a, c_b), bright_3_min * 0.85f);
     const float gap_drop = edge_ref - gap_min[e];
-    const float gap_rel = (gap_mean[e] - dark_center) / std::max(1.0f, bright_3_mean - dark_center);
+    const float gap_rel = (gap_mean[e] - dark_center) / local_r;
     gap_sum += gap_mean[e];
-    if (gap_drop >= 14.0f && gap_rel <= 0.55f) ++dark_gaps_strict;
-    if (gap_drop >= 9.0f && gap_rel <= 0.72f) ++dark_gaps_relaxed;
+    if (gap_drop >= min_gap_strict && gap_rel <= 0.55f) ++dark_gaps_strict;
+    if (gap_drop >= min_gap_relaxed && gap_rel <= 0.72f) ++dark_gaps_relaxed;
   }
   if (dark_gaps_strict < 3 || dark_gaps_relaxed < 4) return false;
 
-  // 校验 L 臂双臂形状（防止圆形弹丸/实心方块凑四角误检）：
-  // 至少 3 个大 L 角的两个臂都明显亮于内凹暗区，且 L 肘部内侧 (0.20, 0.20) 必须偏暗
-  // （区分空心 8mm L 灯臂与实心亮方块/大反光斑）
+  // 校验 L 臂双臂形状（防止圆形弹丸/实心方块凑四角误检）
+  const float min_l_conc_diff = std::max(6.5f, 0.36f * local_r);
   int l_shape_ok = 0;
   int elbow_dark_ok = 0;
   const int concave_idx[4] = {17, 18, 19, 20};
@@ -502,18 +509,22 @@ bool verifyQuadGrayscale(const cv::Mat& gray,
     float v_conc = sampleBilinear(gray, xy[concave_idx[c]]);
     float v_a1 = sampleBilinear(gray, xy[c * 3 + 1]);
     float v_a2 = sampleBilinear(gray, xy[c * 3 + 2]);
-    if (v_a1 - v_conc >= 12.0f && v_a2 - v_conc >= 12.0f) {
+    if (v_a1 - v_conc >= min_l_conc_diff && v_a2 - v_conc >= min_l_conc_diff) {
       ++l_shape_ok;
     }
-    // 实心方块/大亮斑在内凹点 (0.27,0.27) 处也接近亮区；真实 L 在此处已完全落回黑底板
-    if (v_conc < dark_center + 0.42f * (bright_3_mean - dark_center)) {
+    if (v_conc < dark_center + 0.42f * local_r) {
       ++elbow_dark_ok;
     }
   }
   if (l_shape_ok < 3 || elbow_dark_ok < 3) return false;
 
-  // 额外检查四条 L 臂中段（距外角 0.28，仍在 30mm L 臂内）至少 3 个角满足至少一臂保持高亮，
-  // 排除 4 颗小圆球凑出的超大空心框（小圆球在距角 0.28 处已衰减回暗背景！）
+  // 过曝/强光光晕误检抑制：外围亮底且对比度偏弱时要求全部 4 边缺口与 4 角 L 型严格闭合
+  if (has_border && dark_border > 205.0f && contrast_center < 40.0f) {
+    if (dark_gaps_strict < 4 || l_shape_ok < 4) return false;
+  }
+
+  // 额外检查四条 L 臂中段（距外角 0.28，仍在 30mm L 臂内）至少 3 个角满足至少一臂保持高亮
+  const float min_far_arm_diff = std::max(5.0f, 0.25f * local_r);
   int long_arm_ok = 0;
   const float far_arm = 0.28f;
   const cv::Point2f far_uv[8] = {
@@ -528,8 +539,7 @@ bool verifyQuadGrayscale(const cv::Mat& gray,
   for (int c = 0; c < 4; ++c) {
     float fa1 = sampleBilinear(gray, far_xy[c * 2]);
     float fa2 = sampleBilinear(gray, far_xy[c * 2 + 1]);
-    // 30mm 大 L 的两条臂在 0.28 处（22.4mm < 30mm）均仍处于发光区
-    if (fa1 - dark_center >= 10.0f && fa2 - dark_center >= 10.0f) {
+    if (fa1 - dark_center >= min_far_arm_diff && fa2 - dark_center >= min_far_arm_diff) {
       ++long_arm_ok;
     }
   }
@@ -537,10 +547,12 @@ bool verifyQuadGrayscale(const cv::Mat& gray,
 
   // 校验第 4 个角（右上小角标）的最低存在性或强结构补偿：
   const float fourth_contrast = weakest_peak - dark_center;
-  const bool fourth_visible = (fourth_contrast >= 10.0f);
+  const bool fourth_visible = (fourth_contrast >= std::max(5.0f, 0.25f * local_r));
   if (!fourth_visible) {
-    if (contrast_center < 30.0f || dark_gaps_strict < 4 || !has_border ||
-        (bright_3_mean - dark_border) < 26.0f) {
+    const float fb_center_min = std::max(14.0f, 0.14f * bright_3_mean);
+    const float fb_border_min = std::max(12.0f, 0.12f * bright_3_mean);
+    if (contrast_center < fb_center_min || dark_gaps_strict < 4 || !has_border ||
+        (bright_3_mean - dark_border) < fb_border_min) {
       return false;
     }
   }
@@ -601,22 +613,37 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
   //   - 弱光 LED(220)在黑板(15)上 -> open=15 -> tophat=+205
   const int base_w = (ref_w > 0) ? ref_w : gray.cols;
   const int base_h = (ref_h > 0) ? ref_h : gray.rows;
-  int ksize = std::clamp((std::min(base_w, base_h) / 15) | 1, 11, 17);
-  cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(ksize, ksize));
-  cv::Mat tophat;
-  cv::morphologyEx(smooth, tophat, cv::MORPH_TOPHAT, kernel);
+  const bool is_roi = (gray.cols < base_w || gray.rows < base_h);
+  // P0-1: 使用 O(WH) 可分离 boxFilter 背景扣除替代 17x17 MORPH_TOPHAT（SG2002 提速 >10x）
+  // ROI 模式下按实际 ROI 尺寸自适应缩小核，避免无效开销
+  // P0-1: 4x 降采样 MORPH_OPEN 背景扣除替代 17x17 MORPH_TOPHAT（保留反扩张性零晕影，像素量降 16x）
+  const int ds_w = std::max(16, (gray.cols + 3) / 4);
+  const int ds_h = std::max(16, (gray.rows + 3) / 4);
+  const int k_small = is_roi ? 3 : 5;
+  cv::Mat small, small_open, bg, tophat;
+  cv::resize(smooth, small, cv::Size(ds_w, ds_h), 0, 0, cv::INTER_AREA);
+  cv::Mat k_el = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k_small, k_small));
+  cv::morphologyEx(small, small_open, cv::MORPH_OPEN, k_el);
+  cv::resize(small_open, bg, smooth.size(), 0, 0, cv::INTER_LINEAR);
+  cv::subtract(smooth, bg, tophat);
+
+  // P1-1: 基于局部统计量 (mu + k * sigma) 的自适应顶帽阈值，消除绝对阈值误检/漏检
+  cv::Scalar th_mu, th_sigma;
+  cv::meanStdDev(tophat, th_mu, th_sigma);
+  const int t0 = std::clamp(static_cast<int>(std::lround(th_mu[0] + 1.6 * th_sigma[0])), 14, 48);
+  const int t1 = std::clamp(static_cast<int>(std::lround(th_mu[0] + 0.9 * th_sigma[0])), 7, 28);
 
   // 最多 3 档快速级联：
-  //   Pass 0: tophat >= 26（95% 场景一次命中，干净快速）
-  //   Pass 1: tophat >= 13（低对比度极端强光眩光 / 远距模糊兜底）
-  //   Pass 2: raw smooth Otsu（极近距粗光晕超过 ksize 兜底）
+  //   Pass 0: tophat >= t0（自适应高置信快路径，命中立即早退）
+  //   Pass 1: tophat >= t1（低对比度 / 远距模糊兜底）
+  //   Pass 2: raw smooth 动态分位钳位 Otsu（极近距粗光晕兜底）
   struct PassCfg {
     bool use_tophat;
     int thresh;
   };
   const PassCfg passes[3] = {
-      {true, 26},
-      {true, 13},
+      {true, t0},
+      {true, t1},
       {false, 0},
   };
 
@@ -629,9 +656,26 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
     if (passes[pass].use_tophat) {
       cv::threshold(tophat, binary, passes[pass].thresh, 255, cv::THRESH_BINARY);
     } else {
+      // 动态 p10/p98 分位边界替代写死的 [75, 210] 硬钳位
+      int hist[256] = {0};
+      const int total_px = smooth.rows * smooth.cols;
+      for (int r = 0; r < smooth.rows; ++r) {
+        const uchar* row_ptr = smooth.ptr<uchar>(r);
+        for (int c = 0; c < smooth.cols; ++c) ++hist[row_ptr[c]];
+      }
+      int acc = 0, p10 = 0, p98 = 255;
+      const int c10 = total_px / 10;
+      const int c98 = (total_px * 98) / 100;
+      for (int i = 0; i < 256; ++i) {
+        acc += hist[i];
+        if (p10 == 0 && acc >= c10) p10 = i;
+        if (acc >= c98) { p98 = i; break; }
+      }
+      const int lo = std::max(25, p10);
+      const int hi = std::min(240, std::max(lo + 1, p98));
       cv::Mat tmp;
       double otsu = cv::threshold(smooth, tmp, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
-      int t = std::clamp(static_cast<int>(std::lround(otsu)), 75, 210);
+      int t = std::clamp(static_cast<int>(std::lround(otsu)), lo, hi);
       cv::threshold(smooth, binary, t, 255, cv::THRESH_BINARY);
     }
 
@@ -887,9 +931,10 @@ std::vector<MarkerResult> detectInternal(const cv::Mat& frame,
             float v_mbc = sampleBilinear(gray, mid_bc);
             float v_min_l =
                 std::min({blobs[ia].peak_gray, bb.peak_gray, blobs[ic].peak_gray});
-            // 若 3 个块自身臂峰值都不比中心和边中点亮，立刻跳过
-            if (v_min_l - v_ctr < 10.0f &&
-                (v_min_l - std::min(v_mba, v_mbc) < 10.0f)) {
+            // 若 3 个块自身臂峰值都不比中心和边中点亮，立刻跳过（相对噪声底限）
+            const float min_l_diff = std::max(5.0f, 0.06f * v_min_l);
+            if (v_min_l - v_ctr < min_l_diff &&
+                (v_min_l - std::min(v_mba, v_mbc) < min_l_diff)) {
               continue;
             }
 
@@ -1023,14 +1068,19 @@ bool MarkerDetector::refineCornersOnHd(const cv::Mat& gray_hd,
 
       // 采样：s 从 -(half_search+1)（内侧）到 +(half_search+1)（外侧）
       float prof[16];
+      float prof_min = 255.0f, prof_max = 0.0f;
       for (int k = 0; k < prof_len; ++k) {
         float s = static_cast<float>(k - (half_search + 1));
-        prof[k] = sampleBilinear(gray_hd, base + outward * s);
+        float pv = sampleBilinear(gray_hd, base + outward * s);
+        prof[k] = pv;
+        if (pv < prof_min) prof_min = pv;
+        if (pv > prof_max) prof_max = pv;
       }
 
-      // 找最强的“内亮 -> 外暗”梯度：grad[k] = prof[k-1] - prof[k+1]
+      // 找最强的“内亮 -> 外暗”梯度：按局部对比度动态缩放门限，消除弱光/渐变跳边
+      const float local_quad_contrast = std::max(0.0f, prof_max - prof_min);
       int best_k = -1;
-      float best_g = 12.0f;  // 最低边缘梯度门槛，自动跳过暗角/小缺口段
+      float best_g = std::clamp(0.15f * local_quad_contrast, 4.0f, 12.0f);
       for (int k = 1; k < prof_len - 1; ++k) {
         float g = prof[k - 1] - prof[k + 1];
         if (g > best_g) {

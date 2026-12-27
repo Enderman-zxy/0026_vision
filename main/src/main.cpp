@@ -364,9 +364,24 @@ int _main(int argc, char* argv[]) {
   {
     // 分辨率开到 640x480 灰度，底层硬件直接产出单通道图
     camera::Camera cam(CAM_W, CAM_H, image::FMT_GRAYSCALE, nullptr, -1, 1);
-    // 强制切回自动曝光（适配新版 MaixCDK 强类型枚举 camera::AeMode::Auto）
-    cam.exp_mode(camera::AeMode::Auto);
-    cam.skip_frames(5);
+    // P0-2: 保持自动曝光（兼容 MaixCDK-v410 int 接口），下调目标亮度防过曝削顶并等待 AE 收敛
+    cam.exp_mode(0);
+    cam.luma(38);
+    {
+      int prev_exp = -1;
+      int stable_cnt = 0;
+      for (int i = 0; i < 25; ++i) {
+        cam.skip_frames(1);
+        int cur_exp = cam.exposure();
+        if (prev_exp > 0 &&
+            std::abs(cur_exp - prev_exp) * 100 < prev_exp * 5) {
+          if (++stable_cnt >= 3) break;
+        } else {
+          stable_cnt = 0;
+        }
+        prev_exp = cur_exp;
+      }
+    }
     log::info("[Cam] exp=%d us gain=%d luma=%d", cam.exposure(), cam.gain(),
               cam.luma());
     log::info(
@@ -377,6 +392,11 @@ int _main(int argc, char* argv[]) {
         kCameraExtrinsics.pitch_deg);
 
     int frame_count = 0;
+#if TIME_MEASURE
+    uint64_t tm_total_us = 0, tm_proc_us = 0;
+    uint64_t tm_hit_us = 0, tm_miss_us = 0;
+    int tm_all_cnt = 0, tm_hit_cnt = 0, tm_miss_cnt = 0;
+#endif
 
     while (!app::need_exit()) {
       int key_code = 0, key_state = 0;
@@ -554,14 +574,7 @@ int _main(int argc, char* argv[]) {
               last_height_residual_mm);
         }
         send_data_packet(send_x, send_y, send_d);
-#if TIME_MEASURE
-        uint64_t us_end = maix::time::ticks_us();
-        if (frame_count % 10 == 0) {
-          log::info("time: total=%llu us proc=%llu us",
-                    static_cast<unsigned long long>(us_end - us_start),
-                    static_cast<unsigned long long>(us_end - us_proc_start));
-        }
-#endif
+
 #if ENABLE_DEBOUNCE
         if (current_state == STATE_TRACK_EXIT && exit_is_stable &&
             exit_aligned_frames >= MIN_EXIT_ALIGNED_FRAMES) {
@@ -578,6 +591,35 @@ int _main(int argc, char* argv[]) {
           log::info("Exit Tag aligned. Send 0xFC, entering IDLE");
         }
       }
+#if TIME_MEASURE
+      {
+        uint64_t us_end = maix::time::ticks_us();
+        uint64_t dt_total = us_end - us_start;
+        uint64_t dt_proc = us_end - us_proc_start;
+        tm_total_us += dt_total;
+        tm_proc_us += dt_proc;
+        tm_all_cnt++;
+        if (detected) {
+          tm_hit_us += dt_total;
+          tm_hit_cnt++;
+        } else {
+          tm_miss_us += dt_total;
+          tm_miss_cnt++;
+        }
+        if (tm_all_cnt >= 30) {
+          log::info(
+              "time(30f): all_avg=%llu us proc_avg=%llu us hit(%d)=%llu us miss(%d)=%llu us",
+              static_cast<unsigned long long>(tm_total_us / tm_all_cnt),
+              static_cast<unsigned long long>(tm_proc_us / tm_all_cnt),
+              tm_hit_cnt,
+              static_cast<unsigned long long>(tm_hit_cnt ? tm_hit_us / tm_hit_cnt : 0),
+              tm_miss_cnt,
+              static_cast<unsigned long long>(tm_miss_cnt ? tm_miss_us / tm_miss_cnt : 0));
+          tm_total_us = tm_proc_us = tm_hit_us = tm_miss_us = 0;
+          tm_all_cnt = tm_hit_cnt = tm_miss_cnt = 0;
+        }
+      }
+#endif
       delete img;
       frame_count++;
     }
