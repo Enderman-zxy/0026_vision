@@ -35,7 +35,7 @@ constexpr int kMaxHamming = 6;
 
 // 候选四边形
 constexpr double kMinAreaPx =
-    1000.0;  // 太小解不出 6x6 格（640x480 下约 32px 见方）
+    400.0;  // 太小解不出 6x6 格（320x240 检测分辨率下约 20px 见方）
 constexpr float kAspectMin = 0.70f;  // 斜视时是梯形，别卡太死
 constexpr float kAspectMax = 1.0f / 0.70f;
 constexpr double kApproxEpsRatio = 0.02;
@@ -118,6 +118,51 @@ uint64_t packBits(const uint8_t bits[6]) {
   return v;
 }
 
+struct DecodeResult {
+  bool border_ok = false;
+  int border_bad = 99;
+  int hamming = 99;
+  int tag = -1;
+  int rotation = 0;
+  uint8_t data[6] = {0, 0, 0, 0, 0, 0};
+};
+
+// 给 8x8 采样格子解出 6x6 数据区，并在白名单里做 4 个旋转方向的汉明匹配。
+DecodeResult decodeGrid(const uint8_t grid[8][8]) {
+  DecodeResult r;
+  // 外圈必须是黑的（TAG36H11 的黑边），最多容忍 2 格
+  int border_bad = 0;
+  for (int i = 0; i < 8; ++i) {
+    border_bad += grid[0][i];
+    border_bad += grid[7][i];
+    border_bad += grid[i][0];
+    border_bad += grid[i][7];
+  }
+  r.border_bad = border_bad;
+  r.border_ok = (border_bad <= 2);
+
+  for (int row = 0; row < 6; ++row) {
+    r.data[row] = 0;
+    for (int c = 0; c < 6; ++c)
+      r.data[row] |= static_cast<uint8_t>(grid[row + 1][c + 1] << (5 - c));
+  }
+
+  uint8_t rotated[6];
+  for (int tag = 0; tag < kTagWhitelistCount; ++tag) {
+    for (int row = 0; row < 6; ++row) rotated[row] = r.data[row];
+    for (int rot = 0; rot < 4; ++rot) {
+      const int d = hamming6x6(rotated, kTagBits[tag]);
+      if (d < r.hamming) {
+        r.hamming = d;
+        r.tag = tag;
+        r.rotation = rot;
+      }
+      rotateBits90cw(rotated);
+    }
+  }
+  return r;
+}
+
 // 每帧最多打印几次"几何像标签但位图案不匹配"的观测值，方便现场换模板
 int g_bit_report_budget = 5;
 
@@ -130,7 +175,13 @@ bool ExitTagRecognizer::tryBinary(const cv::Mat& gray, const cv::Mat& binary,
                                   float zero_y, ExitTagResult& result) {
   std::vector<std::vector<cv::Point>> contours;
 
-  cv::findContours(binary.clone(), contours, cv::RETR_EXTERNAL,
+  // 强光/过曝时黑边可能被白色数据格和背景"吃"出几个小缺口，外轮廓
+  // 就不再是完整的四边形。3x3 闭运算只补这种 1~2px 的缝，不会把
+  // 10px 以上的数据格糊掉；后面仍然要过码字校验。
+  cv::Mat closed;
+  cv::morphologyEx(binary, closed, cv::MORPH_CLOSE,
+                   cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+  cv::findContours(closed, contours, cv::RETR_EXTERNAL,
                    cv::CHAIN_APPROX_SIMPLE);
 
   struct Candidate {
@@ -211,66 +262,59 @@ bool ExitTagRecognizer::tryBinary(const cv::Mat& gray, const cv::Mat& binary,
       vmin = std::min(vmin, vals[static_cast<size_t>(i)]);
       vmax = std::max(vmax, vals[static_cast<size_t>(i)]);
     }
-    // 对比度太低就不是标签（白墙、暗块）
-    if (vmax - vmin < 30.0f) continue;
+    // 强光/眩光会把黑格和白格都推到 200 以上，只剩几个灰度级的差；
+    // 这里不能卡太高（原来 30 会把这种标签直接丢掉），真正防误检的是
+    // 后面的码字汉明距离，不是对比度。
+    if (vmax - vmin < 4.0f) continue;
 
+    // 逐格阈值有两条路，取汉明距离更小的那条：
+    //  1) 全局 (vmin+vmax)/2：光照均匀时最稳；
+    //  2) 5x5 格子局部均值：白天阴影/车灯渐变时，白格在暗半边会掉到
+    //     80 左右，全局阈值会把它们全判黑（实测汉明距离 7~8）。
+    //     用局部均值做高通，阴影里白格仍比周围亮，汉明距离回到 0。
+    // 只对已经通过几何/外框校验的候选做这两次解码，不增加误检面。
+    uint8_t grid_global[8][8];
+    uint8_t grid_local[8][8];
     const float thr = 0.5f * (vmin + vmax);
-    uint8_t grid[8][8];
-    for (int r = 0; r < 8; ++r)
-      for (int c = 0; c < 8; ++c)
-        grid[r][c] = (vals[static_cast<size_t>(r * 8 + c)] > thr) ? 1 : 0;
-
-    // 外圈必须是黑的（TAG36H11 的黑边），最多容忍 2 格
-    int border_bad = 0;
-    for (int i = 0; i < 8; ++i) {
-      border_bad += grid[0][i];
-      border_bad += grid[7][i];
-      border_bad += grid[i][0];
-      border_bad += grid[i][7];
-    }
-    if (border_bad > 2) continue;
-
-    // 取 6x6 数据区，4 个旋转方向都和模板比一遍
-    uint8_t data[6];
-    for (int r = 0; r < 6; ++r) {
-      data[r] = 0;
-      for (int c = 0; c < 6; ++c)
-        data[r] |= static_cast<uint8_t>(grid[r + 1][c + 1] << (5 - c));
-    }
-
-    int best_hamming = 99;
-    int best_tag = -1;
-    int best_rot = 0;
-    uint8_t rotated[6];
-    for (int tag = 0; tag < kTagWhitelistCount; ++tag) {
-      for (int r = 0; r < 6; ++r) rotated[r] = data[r];
-      for (int rot = 0; rot < 4; ++rot) {
-        int d = hamming6x6(rotated, kTagBits[tag]);
-        if (d < best_hamming) {
-          best_hamming = d;
-          best_tag = tag;
-          best_rot = rot;
-        }
-        rotateBits90cw(rotated);
+    cv::Mat vals_mat(8, 8, CV_32F, vals.data());
+    cv::Mat local_mean;
+    cv::blur(vals_mat, local_mean, cv::Size(5, 5), cv::Point(-1, -1),
+             cv::BORDER_REPLICATE);
+    for (int r = 0; r < 8; ++r) {
+      for (int c = 0; c < 8; ++c) {
+        const float v = vals[static_cast<size_t>(r * 8 + c)];
+        grid_global[r][c] = (v > thr) ? 1 : 0;
+        grid_local[r][c] =
+            (v > local_mean.at<float>(r, c) + 2.0f) ? 1 : 0;
       }
     }
 
-    if (best_hamming > kMaxHamming || best_tag < 0) {
+    DecodeResult global_dec = decodeGrid(grid_global);
+    DecodeResult local_dec = decodeGrid(grid_local);
+    DecodeResult best_dec = global_dec;
+    if (local_dec.border_ok &&
+        (!best_dec.border_ok || local_dec.hamming < best_dec.hamming)) {
+      best_dec = local_dec;
+    }
+
+    if (!best_dec.border_ok || best_dec.hamming > kMaxHamming ||
+        best_dec.tag < 0) {
       if (g_bit_report_budget > 0) {
         --g_bit_report_budget;
         log::info(
-            "[ExitTag] geometry ok but pattern mismatch (hamming=%d) "
+            "[ExitTag] geometry ok but pattern mismatch (hamming=%d/%d) "
             "bits=0x%010llx",
-            best_hamming, static_cast<unsigned long long>(packBits(data)));
+            global_dec.hamming, local_dec.hamming,
+            static_cast<unsigned long long>(packBits(global_dec.data)));
       }
-      // continue;
+      continue;
     }
 
     // 通过：填结果
     result.detected = true;
-    result.id = best_tag;
-    result.rotation = best_rot;
-    result.observed_bits = packBits(data);
+    result.id = best_dec.tag;
+    result.rotation = best_dec.rotation;
+    result.observed_bits = packBits(best_dec.data);
     result.corners = quad;
 
     // 透视下的真实中心：把 (0.5,0.5) 映射过去
@@ -328,6 +372,20 @@ bool ExitTagRecognizer::detect(cv::Mat& frame, int img_w, int img_h,
                         cv::THRESH_BINARY_INV, 31, 5);
   if (tryBinary(gray, adaptive, img_w, img_h, zero_x, zero_y, result))
     return true;
+
+  // 阴影/明暗交界的标牌：黑边本身很黑，但 Otsu 会把"暗背景"也划成
+  // 前景，和黑边粘成一个大轮廓。加大 C（要求比局部均值暗很多）可以把
+  // 黑边单独切出来；窗口大小覆盖远近两种标签。
+  cv::adaptiveThreshold(gray, adaptive, 255, cv::ADAPTIVE_THRESH_MEAN_C,
+                        cv::THRESH_BINARY_INV, 51, 25);
+  if (tryBinary(gray, adaptive, img_w, img_h, zero_x, zero_y, result))
+    return true;
+
+  // 小标签/强阴影时局部窗口会覆盖整块牌，自适应反而把黑边抹掉；
+  // 黑边在灰度上通常 <80，用一个低阈值兜底。
+  cv::Mat dark;
+  cv::threshold(gray, dark, 40, 255, cv::THRESH_BINARY_INV);
+  if (tryBinary(gray, dark, img_w, img_h, zero_x, zero_y, result)) return true;
 
   return false;
 }

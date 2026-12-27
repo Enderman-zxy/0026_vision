@@ -20,6 +20,6 @@ class MarkerDetector {
   std::vector<MarkerResult> detectMultiple(const cv::Mat& frame);
 
  private:
-  cv::Mat preprocess(const cv::Mat& frame);
+  std::vector<cv::Mat> preprocess(const cv::Mat& frame);
   std::vector<cv::Point2f> sortPoints(const std::vector<cv::Point2f>& pts);
 };

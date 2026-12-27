@@ -10,11 +10,14 @@
 // 1=特殊状态（未检测到）下返回特殊值
 #define SPECIAL_STATUS 0
 // 时间测量开关 1=开启时间测量 0=关闭时间测量
-#define TIME_MEASURE 0
+#define TIME_MEASURE 1
 
 // #include "main.h"
 
 #include <unistd.h>
+
+#include <cstdlib>
+#include <cmath>
 
 #include "ExitTagRecognizer.h"
 #include "MarkerDetector.h"
@@ -43,8 +46,14 @@ using namespace maix;
 
 const int CAM_W = 640;
 const int CAM_H = 480;
+// 检测统一缩到 320x240。全分辨率 640x480 在 MaixCAM 上单帧经常
+// 100ms 以上，跟不上控制周期；320 下仍保留 8mm 灯臂约 2px，配合
+// 不做形态学侵蚀和多档阈值可以识别。检测分辨率与相机内参标定一致，
+// 位姿/距离不需要再做缩放补偿。
 const int ALGO_W = 320;
 const int ALGO_H = 240;
+const int CALIB_W = 320;
+const int CALIB_H = 240;
 
 // MARK 灯外廓 80x80mm（规则手册图 5-8）。
 // 注意：实测这个常数直接决定距离读数的比例，必须台架标定 ——
@@ -61,8 +70,8 @@ const std::vector<cv::Point3f> L_MARKER_3D_POINTS = {
     {-HALF_SIZE, HALF_SIZE, 0}};
 
 // 边沿补偿（像素，每个边往外扩多少）。
-// 二值化 + 3x3 开运算会把发光区域的边啃掉一点，"目标看起来比实际小 ->
-// 距离读大"。 默认 0（不动几何）。台架标定方法：正对 0.3m / 0.6m 各读一次
+// 二值化会把发光区域的边啃掉一点，"目标看起来比实际小 -> 距离读大"。
+// 默认 0（不动几何）。台架标定方法：正对 0.3m / 0.6m 各读一次
 // forward_mm，
 //   - 两处都偏大且远处偏得更多  -> 把这里调成正的（0.3~1.0 之间试）
 //   - 两处都偏小（灯过曝外扩）  -> 调成负的
@@ -71,25 +80,25 @@ const float kQuadEdgeGrowPx = 0.0f;
 
 // ===== 相机安装外参 ========================================================
 // [H8] 车上没有云台：相机和车体刚性固连，所以这组量是常量，装好车量一次填进来。
-// 不改这组量也能跑，但 d 会把高度差和横向偏差一起算进去（斜距），
-// 近距离误差可以到 +20%~+60%，而且"到位"判据永远达不到 0。
+// 距离 forward_mm 用"已知灯高/相机高度差 + PnP 三维斜距"求水平分量，
+// 不再依赖 pitch_deg；pitch_deg 只用于 height_residual 诊断。
+// cam_height_m / target_height_m 会直接影响距离，必须实测/核对；cam_forward_m
+// 是相机相对车体旋转中心的前移量，没量就填 0 时得到的是相机到目标的距离。
 //
 // 怎么量：
-//   pitch_deg     拿水平仪/瞄准线：镜头中心对着 2m
-//   外一个和相机等高的点，读数应为 0；x
-//                 若对着地面某点，量出"该点离地高度差 / 水平距离"取 atan。
+//   pitch_deg     水平仪量镜头光轴相对水平的俯角（只做诊断）。
 //   cam_height_m  卷尺量镜头中心到地面。
 //   cam_forward_m
 //   卷尺量镜头中心到车体旋转中心（麦克纳姆轮几何中心）的前向距离，镜头在旋转中心前方为正。
 
 CameraExtrinsics kCameraExtrinsics = {
     -10.0,  // pitch_deg      光轴下俯角（度），正 = 向下看
-    0.20,   // cam_height_m   相机光心离地高度（米）—— 必须实测
+    0.08,   // cam_height_m   相机光心离地高度（米）—— 必须实测
     0.135,  // target_height_m MARK 灯中心离地高度（米，规则手册推算，不用改）
     0.0,    // cam_forward_m  相机相对车体旋转中心的前移量（米）
 };
 
-// 相机参数
+// 相机参数（标定在 320x240；检测分辨率变化时把角点缩放到这个模型下）
 cv::Mat camera_matrix = (cv::Mat_<double>(3, 3) << 249.7885517, 0., 162.208795,
                          0., 249.9703717, 115.9213142, 0., 0., 1.);
 cv::Mat dist_coeffs = (cv::Mat_<double>(1, 5) << -0.00517909478, -0.00654534888,
@@ -97,11 +106,11 @@ cv::Mat dist_coeffs = (cv::Mat_<double>(1, 5) << -0.00517909478, -0.00654534888,
 
 MarkerDetector l_marker_detector;
 PoseEstimator l_marker_pose(camera_matrix, dist_coeffs, kCameraExtrinsics);
-// 退出标志跑在 640x480 的 frame_hd 上，所以零点也要从 320x240 的内参换算过去
-// （cx,cy 乘以 CAM_W/ALGO_W = 2）。[M3] 统一用主点当零点。
+// 退出标志同样在 ALGO_W x ALGO_H 上检测；零点用同一套 320x240 内参的
+// 主点。[M3] 统一用主点当零点。
 ExitTagRecognizer exit_tag_recognizer(
-    static_cast<float>(camera_matrix.at<double>(0, 2) * CAM_W / ALGO_W),
-    static_cast<float>(camera_matrix.at<double>(1, 2) * CAM_H / ALGO_H));
+    static_cast<float>(camera_matrix.at<double>(0, 2) * ALGO_W / CALIB_W),
+    static_cast<float>(camera_matrix.at<double>(1, 2) * ALGO_H / CALIB_H));
 
 enum VisionMode {
   STATE_TRACK_BOX,
@@ -119,6 +128,37 @@ int box_detected_frames = 0;
 int box_lost_frames = 0;
 int16_t last_valid_x = 0, last_valid_y = 0, last_valid_d = 0;
 bool box_is_stable = false;
+
+// 退出标签的防抖。识别器本身已经要求严格码字匹配，但标签在运动、
+// 反光、局部遮挡下仍可能偶发单帧误检/漏检。这里要求连续两帧稳定命中
+// 才向外输出；短暂丢失时沿用上一帧（最多 MAX_LOST_FRAMES 帧），
+// 避免电控看到 x 突然归零。
+const int MIN_EXIT_DETECTED_FRAMES = 2;
+const int MIN_EXIT_ALIGNED_FRAMES = 3;
+const int EXIT_ALIGN_TOLERANCE_PX = 20;
+
+int exit_detected_frames = 0;
+int exit_lost_frames = 0;
+int exit_aligned_frames = 0;
+int16_t last_exit_x = 0, last_exit_y = 0, last_exit_d = 0;
+bool exit_is_stable = false;
+#endif
+
+#if ENABLE_DEBOUNCE
+void resetBoxTracking() {
+  box_detected_frames = 0;
+  box_lost_frames = 0;
+  box_is_stable = false;
+  last_valid_x = last_valid_y = last_valid_d = 0;
+}
+
+void resetExitTracking() {
+  exit_detected_frames = 0;
+  exit_lost_frames = 0;
+  exit_aligned_frames = 0;
+  exit_is_stable = false;
+  last_exit_x = last_exit_y = last_exit_d = 0;
+}
 #endif
 
 // int16 上限保护：位姿偶尔解出离谱值时不要把负数当距离发出去
@@ -190,9 +230,9 @@ int read_uart(uint8_t* cmd) {
 // 成功时顺带把竖直残差写进 last_height_residual_mm（诊断用）。
 double last_height_residual_mm = 0.0;
 
-bool process_l_marker(cv::Mat& frame_small, int16_t& out_x, int16_t& out_y,
-                      int16_t& out_d) {
-  auto results = l_marker_detector.detectMultiple(frame_small);
+bool process_l_marker(cv::Mat& frame, cv::Mat& frame_hd, int16_t& out_x,
+                      int16_t& out_y, int16_t& out_d) {
+  auto results = l_marker_detector.detectMultiple(frame);
 
   // if (results.empty() || !results[0].detected_ ||
   //     results[0].points_.size() != 4) {
@@ -232,7 +272,58 @@ bool process_l_marker(cv::Mat& frame_small, int16_t& out_x, int16_t& out_y,
       }
     }
 
-    if (!l_marker_pose.solve(quad, L_MARKER_3D_POINTS)) continue;
+    // 追踪在 320x240 上做（快），但角点回到 640 原图上做一次 subpix 精修
+    // （很便宜）：否则 320 下每个 L 角点会系统性偏内 1~2 个像素，PnP
+    // 读出的距离在 0.5~1m 会偏大 3~5%。精修窗口只用 3x3，防止被
+    // 旁边的数据块/暗边吸走；位移超过 4px 就退回粗角点。
+    const float full_scale = static_cast<float>(CAM_W) / ALGO_W;
+    std::vector<cv::Point2f> quad_full;
+    quad_full.reserve(4);
+    for (const auto& pt : quad) {
+      quad_full.push_back(cv::Point2f(pt.x * full_scale, pt.y * full_scale));
+    }
+    // cornerSubPix 会检查搜索窗口必须完整落在图像内；标靶靠近画面边缘
+    // 时（角点 < 1.5px 或越界）会直接抛 OpenCV 异常，整个进程退出。
+    // 先检查留边，边缘帧跳过精修、继续用粗角点，绝不能让它抛异常。
+    const int kSubpixMargin = 3;
+    bool corners_inside = true;
+    if (!frame_hd.empty() && frame_hd.channels() == 1) {
+      for (const auto& p : quad_full) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) ||
+            p.x < kSubpixMargin || p.y < kSubpixMargin ||
+            p.x > frame_hd.cols - 1 - kSubpixMargin ||
+            p.y > frame_hd.rows - 1 - kSubpixMargin) {
+          corners_inside = false;
+          break;
+        }
+      }
+    }
+    if (corners_inside) {
+      std::vector<cv::Point2f> refined = quad_full;
+      cv::cornerSubPix(
+          frame_hd, refined, cv::Size(3, 3), cv::Size(-1, -1),
+          cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::MAX_ITER,
+                           30, 0.01));
+      bool refined_ok = true;
+      for (size_t k = 0; k < refined.size(); ++k) {
+        if (!std::isfinite(refined[k].x) || !std::isfinite(refined[k].y) ||
+            cv::norm(refined[k] - quad_full[k]) > 4.0) {
+          refined_ok = false;
+          break;
+        }
+      }
+      if (refined_ok) quad_full = refined;
+    }
+
+    // 位姿解算用 320x240 标定模型；把全分辨率角点缩回模型坐标，
+    // 内参/畸变不需要重新标定。
+    const float to_model = static_cast<float>(CALIB_W) / CAM_W;
+    std::vector<cv::Point2f> quad_model;
+    quad_model.reserve(4);
+    for (const auto& pt : quad_full) {
+      quad_model.push_back(cv::Point2f(pt.x * to_model, pt.y * to_model));
+    }
+    if (!l_marker_pose.solve(quad_model, L_MARKER_3D_POINTS)) continue;
 
     double right_mm = 0.0, forward_mm = 0.0, height_residual_mm = 0.0;
 
@@ -246,13 +337,14 @@ bool process_l_marker(cv::Mat& frame_small, int16_t& out_x, int16_t& out_y,
     out_x = x_mm;
 #else
     float sum_u = 0;
-    for (const auto& pt : quad) {
+    for (const auto& pt : quad_full) {
       sum_u += pt.x;
     }
-    float center_u = sum_u * 0.25f;
-    const double cx = camera_matrix.at<double>(0, 2);
-
-    const int16_t x_px = clamp_i16((center_u - cx) * 2.0f);
+    const float center_u = sum_u * 0.25f;
+    // 协议里的 x 是 640 像素单位。
+    const double cx_full =
+        camera_matrix.at<double>(0, 2) * CAM_W / CALIB_W;
+    const int16_t x_px = clamp_i16(center_u - cx_full);
     out_x = x_px;
 #endif
     const int16_t y = 0;
@@ -287,9 +379,11 @@ bool process_exit_tag(cv::Mat& frame_hd, int16_t& out_x, int16_t& out_y,
 
   // 注意：这个字段在 TRACK_EXIT 状态下是"标签像素宽度"（越大越近），
   // 和 TRACK_BOX 状态下的毫米不是同一个量纲，电控必须按状态解释。
-  out_x = result.err_x;
-  out_y = result.err_y;
-  out_d = result.width_px;
+  // 检测在 320x240 上做，协议沿用原来的 640 像素单位，所以乘回来。
+  const double out_scale = static_cast<double>(CAM_W) / ALGO_W;
+  out_x = clamp_i16(result.err_x * out_scale);
+  out_y = clamp_i16(result.err_y * out_scale);
+  out_d = clamp_i16(result.width_px * out_scale);
   return true;
 }
 
@@ -319,6 +413,17 @@ int _main(int argc, char* argv[]) {
   {
     // 分辨率必须开到 640x480
     camera::Camera cam(CAM_W, CAM_H, image::FMT_GRAYSCALE, nullptr, -1, 1);
+    // 强制自动曝光。手动曝光一旦被上一次调试/上电状态保留，白天强光下
+    // 整幅画面过曝，兑换灯和退出码会一起消失；这里显式切回 AE。
+    cam.exp_mode(0);
+    log::info("[Cam] exp=%d us gain=%d luma=%d", cam.exposure(),
+              cam.gain(), cam.luma());
+    log::info(
+        "[Config] algo=%dx%d marker=%.0fmm cam_h=%.3fm target_h=%.3fm "
+        "fwd=%.3fm pitch=%.1f",
+        ALGO_W, ALGO_H, MARKER_SIZE_M * 1000.0f, kCameraExtrinsics.cam_height_m,
+        kCameraExtrinsics.target_height_m, kCameraExtrinsics.cam_forward_m,
+        kCameraExtrinsics.pitch_deg);
 
     int frame_count = 0;
 
@@ -352,14 +457,17 @@ int _main(int argc, char* argv[]) {
           send_single_byte(0xFE);
           current_state = STATE_TRACK_BOX;
 #if ENABLE_DEBOUNCE
-          box_detected_frames = 0;
-          box_lost_frames = 0;
-          box_is_stable = false;
+          resetBoxTracking();
+          resetExitTracking();
 #endif
           log::info("Received 0xFF: start tracking box.");
         } else if (cmd == 0xFD) {
           // send_single_byte(0xFC);
           current_state = STATE_TRACK_EXIT;
+#if ENABLE_DEBOUNCE
+          resetExitTracking();
+          resetBoxTracking();
+#endif
           log::info("Received 0xFD: switch to exit tag.");
         }
       }
@@ -388,17 +496,19 @@ int _main(int argc, char* argv[]) {
       }
 
       cv::Mat frame_hd;
-      // [L1] 相机默认输出 RGB888，要让 OpenCV 拿到真正的 BGR
+      // 相机以 FMT_GRAYSCALE 输出；copy=false 直接包装内存，避免拷贝。
       image::image2cv(*img, frame_hd, false, false);
 
       int16_t send_x = 0, send_y = 0, send_d = 0;
 
       bool detected = false;
 
+      cv::Mat frame_algo;
+      cv::resize(frame_hd, frame_algo, cv::Size(ALGO_W, ALGO_H));
+
       if (current_state == STATE_TRACK_BOX) {
-        cv::Mat frame_small;
-        cv::resize(frame_hd, frame_small, cv::Size(ALGO_W, ALGO_H));
-        detected = process_l_marker(frame_small, send_x, send_y, send_d);
+        detected =
+            process_l_marker(frame_algo, frame_hd, send_x, send_y, send_d);
 #if ENABLE_DEBOUNCE
         if (detected) {
           box_detected_frames++;
@@ -427,7 +537,39 @@ int _main(int argc, char* argv[]) {
         send_d = last_valid_d;
 #endif
       } else if (current_state == STATE_TRACK_EXIT) {
-        detected = process_exit_tag(frame_hd, send_x, send_y, send_d);
+        const bool raw_detected =
+            process_exit_tag(frame_algo, send_x, send_y, send_d);
+#if ENABLE_DEBOUNCE
+        if (raw_detected) {
+          exit_detected_frames++;
+          exit_lost_frames = 0;
+          last_exit_x = send_x;
+          last_exit_y = send_y;
+          last_exit_d = send_d;
+          if (exit_detected_frames >= MIN_EXIT_DETECTED_FRAMES) {
+            exit_is_stable = true;
+          }
+          if (exit_is_stable &&
+              std::abs(static_cast<int>(send_x)) <= EXIT_ALIGN_TOLERANCE_PX) {
+            exit_aligned_frames++;
+          } else {
+            exit_aligned_frames = 0;
+          }
+        } else {
+          exit_detected_frames = 0;
+          exit_lost_frames++;
+          exit_aligned_frames = 0;
+          if (exit_lost_frames > MAX_LOST_FRAMES) {
+            exit_is_stable = false;
+          }
+        }
+        detected = exit_is_stable;
+        send_x = last_exit_x;
+        send_y = last_exit_y;
+        send_d = last_exit_d;
+#else
+        detected = raw_detected;
+#endif
       }
 
       if (detected) {
@@ -438,8 +580,10 @@ int _main(int argc, char* argv[]) {
         // 外参自检：这个残差正常应接近 0；明显非 0 说明
         // kCameraExtrinsics.pitch_deg / cam_height_m 标错了（每 30 帧打一次）
         if (current_state == STATE_TRACK_BOX && frame_count % 30 == 0) {
-          log::info("[Calib] height_residual=%.0f mm (应接近 0)",
-                    last_height_residual_mm);
+          log::info(
+              "[Calib] height_residual=%.0f mm "
+              "(pitch/灯高诊断；距离计算不依赖 pitch)",
+              last_height_residual_mm);
         }
         send_data_packet(send_x, send_y, send_d);
 #if TIME_MEASURE
@@ -448,10 +592,18 @@ int _main(int argc, char* argv[]) {
           log::info("time: %d", us_end - us_start);
         }
 #endif
+#if ENABLE_DEBOUNCE
+        if (current_state == STATE_TRACK_EXIT && exit_is_stable &&
+            exit_aligned_frames >= MIN_EXIT_ALIGNED_FRAMES) {
+#else
         if (current_state == STATE_TRACK_EXIT && send_x >= -20 &&
             send_x <= 20) {
+#endif
           send_single_byte(0xFC);
           current_state = STATE_IDLE;
+#if ENABLE_DEBOUNCE
+          resetExitTracking();
+#endif
           log::info("Exit Tag found. Send 0xFC, entering IDLE");
         }
       }

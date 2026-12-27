@@ -309,18 +309,37 @@ bool PoseEstimator::solve(const std::vector<cv::Point2f>& image_points,
 //       q = -sin*Z_c - cos*Y_c
 bool PoseEstimator::getGroundOffset(double& right_mm, double& forward_mm,
                                     double& height_residual_mm) const {
+  const double xc = tvec_[0], yc = tvec_[1], zc = tvec_[2];
+  const double target_minus_cam =
+      extrinsics_.target_height_m - extrinsics_.cam_height_m;
+  const double right = xc;
+
+  // 距离优先用"已知高度差 + PnP 三维斜距"求水平距离：
+  //   |t|^2 = x^2 + forward^2 + (target_h - cam_h)^2
+  // 这样不再依赖 pitch_deg。pitch 一旦装歪/填错，旧公式的 forward 会跟着
+  // 一起偏；而灯中心高度和相机高度在规则/装车时是固定量，对距离误差的
+  // 敏感度也低得多（高度差 65mm 的错误 10mm 在 1m 处只影响约 0.7mm）。
+  const double range2 = xc * xc + yc * yc + zc * zc;
+  double horizontal2 = range2 - xc * xc - target_minus_cam * target_minus_cam;
+  double forward = 0.0;
+  if (horizontal2 > 1e-8) {
+    forward = std::sqrt(horizontal2);
+  } else {
+    // 数值异常时退回原来的 pitch 旋转，至少不输出 NaN。
+    const double th = extrinsics_.pitch_deg * M_PI / 180.0;
+    const double s = std::sin(th), c = std::cos(th);
+    forward = c * zc - s * yc;
+  }
+
+  // 竖直残差仍按配置的 pitch 算，作为外参/灯高是否标错的诊断量；
+  // 它不再参与 forward 的计算。
   const double th = extrinsics_.pitch_deg * M_PI / 180.0;
   const double s = std::sin(th), c = std::cos(th);
-  const double xc = tvec_[0], yc = tvec_[1], zc = tvec_[2];
-
-  const double right = xc;
-  const double forward = c * zc - s * yc;
   const double up = -s * zc - c * yc;
 
   right_mm = right * 1000.0;
   forward_mm = (forward + extrinsics_.cam_forward_m) * 1000.0;
-  height_residual_mm =
-      (up - (extrinsics_.target_height_m - extrinsics_.cam_height_m)) * 1000.0;
+  height_residual_mm = (up - target_minus_cam) * 1000.0;
   return std::isfinite(right_mm) && std::isfinite(forward_mm);
 }
 

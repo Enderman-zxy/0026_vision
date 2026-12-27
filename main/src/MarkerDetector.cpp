@@ -8,29 +8,30 @@ namespace {
 
 // ===== 判据参数（依据规则手册图 5-8 的 MARK 灯几何）=========================
 //
-// MARK 灯：外廓 80x80mm，4 个 L 各 30x30mm、条宽 8mm，相邻 L 的中心距 50mm，
-// 中间是 20x20mm 的暗区（镜片）。下面这些常数都是按这张图定的，改灯就要重标。
+// MARK 灯：80x80mm 外廓；左上、左下、右下是 30x30mm 的 L（条宽 8mm），
+// 右上角是不对称的小角标：14x14mm 小 L + 两个 8x8mm 方块。中心是暗区。
+// 下面这些常数都是按这张图定的，改灯就要重标。
 //
 // [H2] 两个亮斑中心距 < kClusterRatio * max(两斑尺寸) 才认为属于同一个灯。
-//      几何依据：相邻 L 的中心距 50mm，L 外廓 30mm → 至少 1.67；阈值 200 +
-//      开运算 会把这个 30mm 侵蚀到 16~17px（0.4m 处实测），所以取 2.4
-//      才能稳定合上； 而一颗 42mm 矿石球离最近的 L 中心约 48px，2.4*17=41px
-//      合不到它 —— 旧实现用的是固定 60px 地板，在 0.3~0.7m
-//      这段比目标本身还大，直接吞掉。
+//      相邻 30mm L 的中心距约 50mm；阈值膨胀/侵蚀会让亮斑尺寸在
+//      0.5~1.3 倍之间浮动，取 2.4 能稳定把同一盏灯的亮斑合起来；
+//      而一颗 42mm 矿石球离最近的 L 中心更远，不会误并簇。
+//      旧实现用的是固定 60px 半径，在 0.3~0.7m 这段比目标本身还大。
 constexpr float kClusterRatio = 2.4f;
 
-// [H3] 外接矩形长宽比窗口。斜视时投影是梯形，长宽比必然偏离 1：
-//      yaw=30deg 实测 1.24，35deg 约 1.40 ——
-//      旧实现卡在 1.15，等于"只准正对着看"， 而没有云台时标靶的 yaw
-//      就是车体航向误差，越需要修正时越看不见。 这里放宽到 +-40deg
-//      左右（正对时为 1.0）。
-constexpr float kAspectMax = 1.60f;
-constexpr float kAspectMin = 1.0f / 1.60f;
+// [H3] 斜视时投影是梯形，长宽比必然偏离 1；没有云台时标靶的 yaw
+//      就是车体航向误差，越需要修正时越看不见。这里放宽到约 +-40deg
+//      （正对时为 1.0）。
+// 注意这里量的不是 minAreaRect 的长宽比：当标靶本身有 yaw（斜视）且
+// 在图像里有 roll（车体/相机倾斜）时，minAreaRect 会被转到一个很别扭的
+// 角度，长宽比会虚高到 2~3，把本来正常的灯判掉。真正的投影四边形对边
+// 平均长度之比才是旋转/透视不变量，见 fitMarker 里的 kAspectMax 判定。
+constexpr float kAspectMax = 1.90f;
+constexpr float kAspectMin = 1.0f / 1.90f;
 
-// [H2] 凸包面积 / 最小外接矩形面积。MARK 灯 4 个 L 的外角正好落在外廓 4
-// 个角上，
-//      所以凸包 ≈ 外廓正方形，fill≈1；"一条线 / 单个 L / 两个斑"的簇 fill
-//      会明显偏小。
+// [H2] 凸包面积 / 最小外接矩形面积。MARK 灯三个大 L 和右上角小角标的
+//      外角都落在外廓 4 个角上，所以凸包 ≈ 外廓正方形，fill≈1；
+//      "一条线 / 单个 L / 两个斑"的簇 fill 会明显偏小。
 constexpr float kMinFillRatio = 0.62f;
 
 constexpr float kMinRectSidePx = 10.0f;  // 小于这个尺寸解不出稳定位姿
@@ -39,26 +40,36 @@ constexpr float kMinQuadSidePx = 8.0f;
 // [H1] 不再用"必须有 4 个独立轮廓"当判据（旧实现一个 L 少 1 个像素²
 // 就整帧丢），
 //      改成看 MARK 灯自身的光学签名（图 5-8）：
-//        1) 4 个象限里都有亮斑（4 个 L 分布在 4 个角上）；
-//        2) 中心是暗的（中间 20x20mm 是镜片，不是亮面）；
-//        3) 4 条边的中点都是暗的（相邻两个 L 之间留了 20mm 的缺口）。
+//        1) 4 个象限里都有亮斑（三个 L + 右上角小角标分布在 4 个角上）；
+//        2) 中心是暗的；
+//        3) 4 条边的中点都是暗的（相邻亮斑之间留了 20mm 的缺口）。
 //      这三条合起来把"一整块亮矩形 / 墙上反光 / 旁边多一颗矿石"挡在外面，
 //      而且不再依赖轮廓个数，单帧鲁棒性由"结构"而不是"计数"保证。
 constexpr int kMinBlobsPerQuadrant = 1;
-// 4 个 L 的形心离方框中心 ≈0.74 个半边长（L 的形心在距外角 10.35mm 处）。
-// 实测视频里是 0.79~0.82（阈值+开运算会把 8mm 细臂啃掉一点，形心外移）。
-// 这个区间把"旁边多一颗矿石把方框撑大"的情况挡掉：方框被撑大后，真正的 4 个 L
-// 只落在 0.4~0.5 处，会掉出下界。
+// 30mm L 的形心离方框中心 ≈0.74 个半边长（形心距外角 10.35mm）；
+// 右上角 14mm 小 L 的形心更靠外，约 0.86。阈值膨胀/萎缩会让这两个值
+// 浮动，所以取 0.55~0.98。这个区间把"旁边多一颗矿石把方框撑大"挡掉：
+// 方框被撑大后，真实亮斑会掉到 0.4~0.5，出下界。
 constexpr float kCornerSpreadMin = 0.55f;
 constexpr float kCornerSpreadMax = 0.98f;
 constexpr float kCenterBoxRatio = 0.22f;    // 中心取样框占四边形的比例
 constexpr float kMaxCenterBright = 0.50f;   // 中心框内亮像素占比上限
 constexpr float kMaxEdgeMidBright = 0.35f;  // 边中点缺口内亮像素占比上限
 
-// 灯是自发光、会过曝到 255，所以阈值下限取 200；Otsu 更高时用 Otsu。
-// 这样环境变亮（白天/补光）时阈值跟着抬高，不会把墙面当目标。
-constexpr int kBrightFloor = 170;
-constexpr int kBrightCeil = 230;
+// 灯是自发光、会过曝到 255。阈值不能写死：白天/补光时墙面也很亮，
+// 晚上自动曝光又会把 LED 压到 120~160。
+// 这里用 Otsu 自适应阈值，并限制在 [kBrightFloor, kBrightCeil]：
+//   - 下限避免极暗画面里 Otsu 退化成 0，把传感器噪声全当前景；
+//   - 上限保证强光/过曝时不会把 LED 一起阈值掉。
+// 真正挡掉误检的是后面的"4 象限 + 中心暗 + 4 边中点暗"结构判据，
+// 不是阈值本身。
+constexpr int kBrightFloor = 50;
+constexpr int kBrightCeil = 200;
+
+// 背景（白墙/补光/反光）在二值图里可能是一整块很大的连通域。
+// 这不是 MARK 灯的任何一个 L（80mm 的灯在最近距离下单个 L 也只占画面
+// 的一小块），必须剔除，否则它会和真正的亮斑并簇，把方框撑大。
+constexpr double kMaxBlobAreaRatio = 0.20;
 
 // ===== 小工具 ==============================================================
 
@@ -156,9 +167,8 @@ bool fitMarker(const std::vector<Blob>& blobs, const std::vector<int>& members,
   if (rw < kMinRectSidePx || rh < kMinRectSidePx) return false;
   if (rh > rw) std::swap(rw, rh);
 
-  // [H3] 长宽比窗口放宽（旧的是 0.85~1.15）
-  float aspect_ratio = rw / rh;
-  if (aspect_ratio > kAspectMax || aspect_ratio < kAspectMin) return false;
+  // minAreaRect 只用来算填充率和兜底四边形。它的长宽比在"yaw + roll"
+  // 同时存在时会虚高，不能作为判据，下面改用四边形对边长度之比。
 
   // 凸包填充率：排除"细长 / 只有两条边"的簇
   std::vector<cv::Point> hull;
@@ -184,13 +194,22 @@ bool fitMarker(const std::vector<Blob>& blobs, const std::vector<int>& members,
   }
 
   bool quad_ok = true;
+  double edge[4] = {0, 0, 0, 0};
   for (int i = 0; i < 4; ++i) {
-    if (cv::norm(quad[i] - quad[(i + 1) % 4]) < kMinQuadSidePx) {
-      quad_ok = false;
-      break;
-    }
+    edge[i] = cv::norm(quad[i] - quad[(i + 1) % 4]);
+    if (edge[i] < kMinQuadSidePx) quad_ok = false;
   }
   if (!quad_ok) return false;
+
+  // 投影正方形（允许斜视成梯形）的对边平均长度之比。
+  // 旋转不会改变这个比值，但 minAreaRect 的长宽比会。
+  {
+    double w_mean = 0.5 * (edge[0] + edge[2]);
+    double h_mean = 0.5 * (edge[1] + edge[3]);
+    if (h_mean < 1e-6) return false;
+    float aspect = static_cast<float>(w_mean / h_mean);
+    if (aspect < kAspectMin || aspect > kAspectMax) return false;
+  }
 
   cv::Point2f qc(0, 0);
   for (const auto& p : quad) qc += p;
@@ -218,8 +237,8 @@ bool fitMarker(const std::vector<Blob>& blobs, const std::vector<int>& members,
       if (quadrant_count[i][j] < kMinBlobsPerQuadrant) return false;
 
   // [H2] 每个象限里要有一个"位置正确"的亮斑：形心落在半边长的
-  //      [kCornerSpreadMin, kCornerSpreadMax] 区间里（正常 MARK 灯
-  //      ≈0.74~0.82）。 干扰亮斑把方框撑大后，4 个 L 的形心会缩到
+  //      [kCornerSpreadMin, kCornerSpreadMax] 区间里（30mm L ≈0.74，
+  //      右上小 L ≈0.86）。干扰亮斑把方框撑大后，真实亮斑的形心会缩到
   //      0.4~0.5，这里会判否， 避免"框被撑大 → d 变小 →
   //      车多冲一段"这种静默错误。
   float half_u =
@@ -285,15 +304,14 @@ cv::Point2f getContourCenter(const std::vector<cv::Point>& contour) {
 
 MarkerDetector::MarkerDetector() {}
 
-// 预处理图像：灰度化、自适应二值化、形态学操作
-// [H6 同类] 旧实现用固定的 inRange(200,255)。灯过曝到 255 时没问题，但环境一
-// 变亮（白天、补光、自动曝光抬升）墙面/反光也会
-// >200，整幅图变成一个或几个大亮块。 现在用 max(200,
-// Otsu)：暗场景保持原来的行为，亮场景阈值自动抬高。
-cv::Mat MarkerDetector::preprocess(const cv::Mat& frame) {
-  if (frame.empty()) {
-    return cv::Mat();
-  }
+// 预处理图像：灰度化 + 多档二值化。
+// 旧实现用固定阈值 200；环境一暗（自动曝光把 LED 压到 120~160）就全丢，
+// 环境一亮（白天/补光）又把墙面/反光一起当前景。这里先给一档 Otsu，
+// 再附几档低阈值兜底；阈值夹在 [kBrightFloor, kBrightCeil]，由后面的
+// 结构判据负责去伪。detectMultiple 会按顺序尝试，前面找到就停。
+std::vector<cv::Mat> MarkerDetector::preprocess(const cv::Mat& frame) {
+  std::vector<cv::Mat> binaries;
+  if (frame.empty()) return binaries;
 
   cv::Mat gray;
   if (frame.channels() == 3) {
@@ -302,20 +320,40 @@ cv::Mat MarkerDetector::preprocess(const cv::Mat& frame) {
     gray = frame;
   }
 
-  // cv::Mat otsu_dst;
-  // double otsu = cv::threshold(gray, otsu_dst, 0, 255,
-  //                             cv::THRESH_BINARY | cv::THRESH_OTSU);
-  // int thresh = static_cast<int>(std::lround(otsu));
-  // if (thresh < kBrightFloor) thresh = kBrightFloor;
-  int thresh = kBrightFloor;  // [H6] 暂时不启用 Otsu，避免白天/补光时墙面被误判为灯
+  cv::Mat otsu_dst;
+  double otsu = cv::threshold(gray, otsu_dst, 0, 255,
+                              cv::THRESH_BINARY | cv::THRESH_OTSU);
+  int thresh = static_cast<int>(std::lround(otsu));
+  if (thresh < kBrightFloor) thresh = kBrightFloor;
+  if (thresh > kBrightCeil) thresh = kBrightCeil;
 
-  cv::Mat binary;
-  cv::threshold(gray, binary, thresh, kBrightCeil, cv::THRESH_BINARY);
+  // 白天强光下，环境亮度可能高于灯珠：Otsu 会把阈值抬到灯珠之上，
+  // 于是灯珠反而被判成背景（实测灯珠 100、背景 255 时必然漏检）。
+  // Otsu 之外再准备几个低阈值兜底；真正用来筛掉墙面/反光的是
+  // 后面的四象限+中心暗+边中点暗结构，而不是阈值高低。50/80 覆盖
+  // 强光下灯珠被环境压暗的情况，120/150/160 给"黑底板被眩光抬高"的情况。
+  const int candidates[6] = {thresh, 80, 50, 120, 150, 160};
+  std::vector<int> thresholds;
+  for (int t : candidates) {
+    bool seen = false;
+    for (int u : thresholds) {
+      if (u == t) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) thresholds.push_back(t);
+  }
+  for (int t : thresholds) {
+    cv::Mat binary;
+    cv::threshold(gray, binary, t, 255, cv::THRESH_BINARY);
+    binaries.push_back(binary);
+  }
 
-  cv::Mat morphed;
-  cv::morphologyEx(binary, morphed, cv::MORPH_OPEN, cv::Mat());
-
-  return morphed;
+  // 3x3 开运算只去孤立噪点。灯臂最细 8mm，在 320x240 检测分辨率下
+  // 1m 处只剩约 2px，3x3 会把远处的小灯臂啃断，所以这里不做侵蚀，
+  // 交给后面的面积/结构判据去噪。
+  return binaries;
 }
 
 std::vector<MarkerResult> MarkerDetector::detectMultiple(const cv::Mat& frame) {
@@ -324,105 +362,125 @@ std::vector<MarkerResult> MarkerDetector::detectMultiple(const cv::Mat& frame) {
     return results;
   }
 
-  cv::Mat binary = preprocess(frame);
-  if (binary.empty()) {
-    return results;
-  }
+  std::vector<cv::Mat> binaries = preprocess(frame);
+  for (const cv::Mat& binary : binaries) {
+    if (binary.empty()) continue;
 
-  std::vector<std::vector<cv::Point>> contours;
-  cv::findContours(binary, contours, cv::RETR_EXTERNAL,
-                   cv::CHAIN_APPROX_SIMPLE);
+    std::vector<std::vector<cv::Point>> contours;
+    std::vector<cv::Vec4i> hierarchy;
+    // [关键] 不能再用 RETR_EXTERNAL：
+    // 当 MARK 灯外面是白墙/亮地面时，阈值化后亮背景是一个大连通域，
+    // 4 个亮 L 反而变成它的"内孔"。RETR_EXTERNAL 只会返回大背景，
+    // 把真正的灯整个丢掉 —— 这正是白天/补光下识别率骤降的原因。
+    //
+    // 用 RETR_CCOMP：顶层的孔（parent != -1）是"亮背景里的暗板/暗缝"，
+    // 不能当亮斑；而暗板里面的 L 会被 CCOMP 重新归类为顶层轮廓，正好保留。
+    cv::findContours(binary, contours, hierarchy, cv::RETR_CCOMP,
+                     cv::CHAIN_APPROX_SIMPLE);
 
-  // [H1] 面积门槛改成"随画面大小浮动"的同时保留一个很低的绝对地板：
-  // 这里只用来滤掉单像素噪点，真正的判据交给后面的聚簇 + 象限 + 中心暗。
-  const double min_area =
-      std::max(8.0, 0.0002 * static_cast<double>(frame.cols) * frame.rows);
+    // [H1] 面积门槛改成"随画面大小浮动"的同时保留一个很低的绝对地板：
+    // 这里只用来滤掉单像素噪点，真正的判据交给后面的聚簇 + 象限 + 中心暗。
+    // 面积下限不能随画面线性放大：灯右上角那个角标只有 14x14mm，比另外
+    // 三个 L（30x30mm）小一半。320x240 下 1m 处它只有 ~10px^2，旧门槛
+    // 61px^2 会把它整块删掉，四象限判据随之失败。
+    const double min_area =
+        std::max(6.0, 0.00002 * static_cast<double>(frame.cols) * frame.rows);
+    const double max_area =
+        kMaxBlobAreaRatio * static_cast<double>(frame.cols) * frame.rows;
 
-  std::vector<Blob> blobs;
+    std::vector<Blob> blobs;
 
-  for (const auto& contour : contours) {
-    if (cv::contourArea(contour) < min_area) continue;
+    for (size_t ci = 0; ci < contours.size(); ++ci) {
+      const auto& contour = contours[ci];
+      // 只保留顶层（外轮廓）；内孔是背景或灯中间的暗区，不是亮斑。
+      if (!hierarchy.empty() && hierarchy[ci][3] >= 0) continue;
 
-    Blob b;
+      const double area = cv::contourArea(contour);
+      if (area < min_area) continue;
+      if (area > max_area) continue;  // 整片亮背景/大反光，不是灯的单个 L
 
-    b.contour = contour;
-    b.center = getContourCenter(contour);
+      Blob b;
 
-    cv::Rect r = cv::boundingRect(contour);
+      b.contour = contour;
+      b.center = getContourCenter(contour);
 
-    b.size = static_cast<float>(std::max(r.width, r.height));
+      cv::Rect r = cv::boundingRect(contour);
 
-    if (b.size < 2.0f) continue;
+      b.size = static_cast<float>(std::max(r.width, r.height));
 
-    blobs.push_back(std::move(b));
-  }
+      if (b.size < 2.0f) continue;
 
-  const int n = static_cast<int>(blobs.size());
-  if (n < 4) return results;  // 一个灯最少 4 个 L（外加小方块）
-
-  // [H2] 按尺度聚簇：并查集 + "中心距 < kClusterRatio * max(尺寸)"。
-  //      不用固定像素半径，所以距离远近都不变味。
-  std::vector<int> parent(n);
-  std::iota(parent.begin(), parent.end(), 0);
-  for (int i = 0; i < n; ++i) {
-    for (int j = i + 1; j < n; ++j) {
-      float merge_dist = kClusterRatio * std::max(blobs[i].size, blobs[j].size);
-      if (cv::norm(blobs[i].center - blobs[j].center) < merge_dist) {
-        unionSet(parent, i, j);
-      }
+      blobs.push_back(std::move(b));
     }
-  }
 
-  std::vector<std::vector<int>> groups;
-  std::vector<int> root_to_group(n, -1);
+    const int n = static_cast<int>(blobs.size());
+    if (n < 4) continue;  // 一个灯至少要有四个象限的亮斑
 
-  for (int i = 0; i < n; ++i) {
-    int r = findRoot(parent, i);
-    if (root_to_group[r] < 0) {
-      root_to_group[r] = static_cast<int>(groups.size());
-      groups.push_back({});
-    }
-    groups[root_to_group[r]].push_back(i);
-  }
-
-  for (const auto& group : groups) {
-    if (static_cast<int>(group.size()) < 4) continue;
-
-    // [H2] 干扰亮斑（矿石、反光、别的灯）可能因为"自身尺寸更大"把合簇半径撑大，
-    //      从而被并进来。所以这里先用宽松的合簇结果去拟合方框，用 MARK 灯自身的
-    //      结构（4 象限 + 中心暗 + 4 条边中点暗）判决；不通过就把离簇中心最远的
-    //      那一块亮斑剔掉重新拟合，最多剔 2 次。这样"多一颗矿石"能被救回来，
-    //      而"一整块亮矩形"永远救不回来（结构不对）。
-
-    std::vector<int> members = group;
-
-    for (int attempt = 0; attempt < 3; ++attempt) {
-      MarkerResult candidate;
-
-      if (fitMarker(blobs, members, binary, candidate)) {
-        results.push_back(candidate);
-        break;
-      }
-      if (static_cast<int>(members.size()) <= 4) break;
-      // 去掉离簇中心最远的那块亮斑
-
-      cv::Point2f mean_center(0, 0);
-      for (int idx : members) mean_center += blobs[idx].center;
-      mean_center *= 1.0f / static_cast<float>(members.size());
-
-      size_t far_idx = 0;
-      float far_dist = -1.0f;
-      for (size_t k = 0; k < members.size(); ++k) {
-        float d = static_cast<float>(
-            cv::norm(blobs[members[k]].center - mean_center));
-        if (d > far_dist) {
-          far_dist = d;
-          far_idx = k;
+    // [H2] 按尺度聚簇：并查集 + "中心距 < kClusterRatio * max(尺寸)"。
+    //      不用固定像素半径，所以距离远近都不变味。
+    std::vector<int> parent(n);
+    std::iota(parent.begin(), parent.end(), 0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = i + 1; j < n; ++j) {
+        float merge_dist = kClusterRatio * std::max(blobs[i].size, blobs[j].size);
+        if (cv::norm(blobs[i].center - blobs[j].center) < merge_dist) {
+          unionSet(parent, i, j);
         }
       }
-      members.erase(members.begin() + static_cast<long>(far_idx));
     }
-  }
+
+    std::vector<std::vector<int>> groups;
+    std::vector<int> root_to_group(n, -1);
+
+    for (int i = 0; i < n; ++i) {
+      int r = findRoot(parent, i);
+      if (root_to_group[r] < 0) {
+        root_to_group[r] = static_cast<int>(groups.size());
+        groups.push_back({});
+      }
+      groups[root_to_group[r]].push_back(i);
+    }
+
+    for (const auto& group : groups) {
+      if (static_cast<int>(group.size()) < 4) continue;
+
+      // [H2] 干扰亮斑（矿石、反光、别的灯）可能因为"自身尺寸更大"把合簇半径撑大，
+      //      从而被并进来。所以这里先用宽松的合簇结果去拟合方框，用 MARK 灯自身的
+      //      结构（4 象限 + 中心暗 + 4 条边中点暗）判决；不通过就把离簇中心最远的
+      //      那一块亮斑剔掉重新拟合，最多剔 2 次。这样"多一颗矿石"能被救回来，
+      //      而"一整块亮矩形"永远救不回来（结构不对）。
+
+      std::vector<int> members = group;
+
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        MarkerResult candidate;
+
+        if (fitMarker(blobs, members, binary, candidate)) {
+          results.push_back(candidate);
+          break;
+        }
+        if (static_cast<int>(members.size()) <= 4) break;
+        // 去掉离簇中心最远的那块亮斑
+
+        cv::Point2f mean_center(0, 0);
+        for (int idx : members) mean_center += blobs[idx].center;
+        mean_center *= 1.0f / static_cast<float>(members.size());
+
+        size_t far_idx = 0;
+        float far_dist = -1.0f;
+        for (size_t k = 0; k < members.size(); ++k) {
+          float d = static_cast<float>(
+              cv::norm(blobs[members[k]].center - mean_center));
+          if (d > far_dist) {
+            far_dist = d;
+            far_idx = k;
+          }
+        }
+        members.erase(members.begin() + static_cast<long>(far_idx));
+      }
+    }
+    if (!results.empty()) break;  // 这一档阈值已经找到，不再跑兜底
+  }  // for binary
   return results;
 }
 
