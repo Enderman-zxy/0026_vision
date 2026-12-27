@@ -68,7 +68,7 @@ CameraExtrinsics kCameraExtrinsics = {
     -10.0,  // pitch_deg      光轴下俯角（度），正 = 向下看
     0.08,   // cam_height_m   相机光心离地高度（米）—— 必须实测
     0.135,  // target_height_m MARK 灯中心离地高度（米，规则手册推算，不用改）
-    0.0,    // cam_forward_m  相机相对车体旋转中心的前移量（米）
+    0.12,   // cam_forward_m  相机相对车体旋转中心的前移量（米）
 };
 
 // 相机参数（标定在 320x240）
